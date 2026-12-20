@@ -1,0 +1,50 @@
+name: stp64-ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  c-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [ gcc, clang ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run C tests with ASan + UBSan
+        run: |
+          mkdir -p build
+          ${{ matrix.cc }} -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/test_stp64.c -o build/test_stp64
+          ./build/test_stp64
+
+  c-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile and run C tests with MSVC /W4 /WX
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          cl /nologo /W4 /WX /Iinclude tests\test_stp64.c /Fe:build\test_stp64.exe
+          build\test_stp64.exe
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python tests, selftest, demo, and quick benchmark
+        run: |
+          python python/stp64.py selftest
+          python -m unittest discover -s tests -v
+          python examples/echo_tool.py --demo
+          python bench/bench_stp64.py --quick

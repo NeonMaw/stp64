@@ -1,0 +1,13 @@
+build/
+__pycache__/
+*.exe
+*.o
+*.obj
+*.pyc
+*.pyd
+*.so
+*.dll
+*.dylib
+.DS_Store
+Thumbs.db
+.pytest_cache/
