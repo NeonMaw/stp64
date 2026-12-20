@@ -147,6 +147,53 @@ static int check_negative_gates(const uint8_t clean_wire[64], const char* payloa
     return 0;
 }
 
+static int check_wire_verify_and_targets(const uint8_t clean_wire[64], const char* payload, size_t plen) {
+    uint8_t mut[64];
+    uint8_t out_wire[64];
+    Stp64Frame out_f;
+    Stp64Frame sentinel;
+    int healed = 0;
+    int rc;
+
+    /* 1. stp64_wire_verify clean path */
+    memset(&out_f, 0, sizeof(out_f));
+    rc = stp64_wire_verify(clean_wire, payload, plen, 0x09ULL, &out_f, &healed);
+    if (rc != STP64_OK || healed != 0) FAIL("stp64_wire_verify clean failed");
+
+    /* 2. stp64_wire_verify single-bit heal directly from raw wire */
+    memcpy(mut, clean_wire, 64U);
+    mut[32] = (uint8_t)(mut[32] ^ 0x08U);
+    memset(&out_f, 0, sizeof(out_f));
+    rc = stp64_wire_verify(mut, payload, plen, 0x09ULL, &out_f, &healed);
+    if (rc != STP64_HEALED || healed != 1) FAIL("stp64_wire_verify 1-bit heal failed");
+    stp64_frame_pack(out_wire, &out_f);
+    if (memcmp(out_wire, clean_wire, 64U) != 0) FAIL("stp64_wire_verify healed bytes mismatch");
+
+    /* 3. Fail-closed: out_frame untouched on double-bit ECC fault */
+    memcpy(mut, clean_wire, 64U);
+    mut[24] = (uint8_t)(mut[24] ^ 0x03U);
+    memset(&sentinel, 0x5A, sizeof(sentinel));
+    out_f = sentinel;
+    rc = stp64_wire_verify(mut, payload, plen, 0x09ULL, &out_f, &healed);
+    if (rc != STP64_ERR_ECC_DOUBLE || healed != 0) FAIL("stp64_wire_verify 2-bit reject failed");
+    if (memcmp(&out_f, &sentinel, sizeof(sentinel)) != 0) FAIL("out_frame mutated on error");
+
+    /* 4. Target validation: >8 chars rejected, control byte rejected, lowercase normalized */
+    rc = stp64_frame_seal(&out_f, STP64_OP_CALL, 0U, 42ULL, 0x09ULL, "TOOLONGNAME", payload, (uint32_t)plen);
+    if (rc != STP64_ERR_TARGET) FAIL("Overlong target not rejected");
+
+    rc = stp64_frame_seal(&out_f, STP64_OP_CALL, 0U, 42ULL, 0x09ULL, "BAD\x01", payload, (uint32_t)plen);
+    if (rc != STP64_ERR_TARGET) FAIL("Control-char target not rejected");
+
+    rc = stp64_frame_seal(&out_f, STP64_OP_CALL, 0U, 42ULL, 0x09ULL, "echo", payload, (uint32_t)plen);
+    if (rc != STP64_OK) FAIL("Lowercase target seal failed");
+    stp64_frame_pack(out_wire, &out_f);
+    if (memcmp(out_wire, clean_wire, 64U) != 0) FAIL("Lowercase target did not normalize to ECHO");
+
+    printf("[PASS] Raw wire verify (fail-closed) & strict target normalization\n");
+    return 0;
+}
+
 int main(void) {
     const char* payload = "hello stp64";
     size_t plen = strlen(payload);
@@ -169,6 +216,7 @@ int main(void) {
     if (check_single_bit_heals(wire, payload, plen) != 0) return 1;
     if (check_double_bit_rejects(wire, payload, plen) != 0) return 1;
     if (check_negative_gates(wire, payload, plen) != 0) return 1;
+    if (check_wire_verify_and_targets(wire, payload, plen) != 0) return 1;
 
     printf("VECTOR_HEX=");
     for (i = 0U; i < 64U; ++i) {

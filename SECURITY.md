@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`stp64 v0.1.0`)
+# Security Policy & Threat Model (`stp64 v0.1.1`)
 
 Copyright 2026 Neon Maw LLC — https://neonmaw.org
 
@@ -10,7 +10,7 @@ Copyright 2026 Neon Maw LLC — https://neonmaw.org
 - **`FNV-1a` (64-bit)** detects accidental truncation or bit errors in payload bytes.
 - **Neither protects against an active adversary** who can craft or modify frames. For untrusted IPC or cross-host boundaries, wrap `stp64` in authenticated transport (TLS/mTLS, Noise, or keyed HMAC-SHA256 / AEAD — scheduled as a first-class feature for `v1.0`).
 
-## 2. Mitigations Implemented in `v0.1.0`
+## 2. Mitigations Implemented in `v0.1.1`
 
 1. **`O(1)` Header Bounds Validation:**
    `magic`, `ver`, `op`, and `len <= 65472` (`STP64_MAX_INLINE_BYTES`) are verified in constant time **before** reading or allocating payload memory, eliminating deeply nested JSON recursion bombs and ad-hoc substring parsing bugs.
@@ -22,10 +22,12 @@ Copyright 2026 Neon Maw LLC — https://neonmaw.org
    - no absolute paths (`/`, `\`) or Windows drive prefixes (`C:`)
    - no `..` path segments (POSIX or Windows separators)
    - canonical `Path.resolve()` containment inside `allowed_root.resolve()` (blocking symlink escapes)
-4. **ECC-First Decode Ordering:**
-   `stp64_frame_verify()` validates/heals header ECC **before** trusting `magic`, `ver`, `len`, `cap_mask`, or `fnv1a`, failing closed on any uncorrectable multi-bit error.
-5. **Untrusted Input Marking:**
-   `STP64_FLAG_UNTRUSTED` (`0x02`) explicitly flags externally sourced payloads so downstream handlers can apply stricter sanitization.
+4. **ECC-First Raw-Wire Verification:**
+   `stp64_wire_verify()` validates/heals header ECC on a local copy **before** trusting `magic`, `ver`, `len`, `cap_mask`, or `fnv1a`, writing `*out_frame` only when every gate passes and failing closed on any multi-bit error.
+5. **Fail-Closed MCP Bridge & Untrusted Input Marking:**
+   `serve_stdio()` and `handle_mcp_message()` default to `caller_caps=0`, enforce bounded `Content-Length` reads (`DEFAULT_MAX_MCP_BYTES`), return JSON-RPC `-32700` on malformed JSON, and mark bridged `tools/call` frames with `STP64_FLAG_UNTRUSTED` (`0x02`).
+6. **Error Correlation & Exception Sanitization:**
+   `OP_ERROR` responses preserve caller `seq` and return a generic `internal tool error` payload for unhandled exceptions unless `debug=True` is explicitly enabled.
 
 ## 3. Out-of-Scope / Scheduled for `v1.0`
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Neon Maw LLC (https://neonmaw.org)
-"""stp64 — Structured Tool Protocol (64-Byte Cache-Line Wire Framing), v0.1.0.
+"""stp64 — Structured Tool Protocol (64-Byte Cache-Line Wire Framing), v0.1.1.
 
 Zero-dependency Python 3.10+ reference SDK byte-compatible with include/stp64.h.
 """
@@ -14,6 +14,7 @@ import os
 import re
 import struct
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -67,6 +68,7 @@ ERR_OP = -5
 ERR_LEN = -6
 ERR_FNV1A = -7
 ERR_CAP_DENIED = -8
+ERR_TARGET = -9
 
 FRAME_STRUCT = struct.Struct("<8sIIIIQQQQ8s")
 _WORD_OFFSETS = (0, 8, 16, 24, 32, 40, 56)
@@ -145,8 +147,13 @@ def compute_ecc_bytes(header64: bytes) -> bytes:
 
 
 def encode_target(target: str) -> bytes:
-    raw = target.encode("ascii", errors="strict")[:8]
-    return raw.ljust(8, b"\x00")
+    if len(target) > 8:
+        raise Stp64Error(ERR_TARGET, f"Target slot '{target}' exceeds 8 ASCII bytes")
+    for ch in target:
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E:
+            raise Stp64Error(ERR_TARGET, f"Target slot contains non-printable or non-ASCII byte: 0x{code:02x}")
+    return target.upper().encode("ascii").ljust(8, b"\x00")
 
 
 def decode_target(raw: bytes) -> str:
@@ -317,12 +324,36 @@ class ToolSpec:
     handler: Callable[[dict[str, Any]], Any]
 
 
+def _pipe_read_exact(fd: int, n: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            raise Stp64Error(ERR_LEN, f"Unexpected EOF on pipe (missing {remaining} byte(s))")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _pipe_write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        step = os.write(fd, view[written:])
+        if step <= 0:
+            raise Stp64Error(ERR_LEN, "Pipe write returned 0 bytes")
+        written += step
+
+
 class Stp64Server:
     """Lightweight in-process or bridged stp64 tool registry."""
 
-    def __init__(self, name: str = "stp64-server", version: str = "0.1.0"):
+    def __init__(self, name: str = "stp64-server", version: str = "0.1.1", *, debug: bool = False):
         self.name = name
         self.version = version
+        self.debug = debug
+        self.last_call_flags = 0
         self._by_name: dict[str, ToolSpec] = {}
         self._by_target: dict[str, ToolSpec] = {}
 
@@ -335,7 +366,9 @@ class Stp64Server:
         description: str = "",
         schema: dict[str, Any] | None = None,
     ) -> Callable[[Callable[[dict[str, Any]], Any]], Callable[[dict[str, Any]], Any]]:
-        slot = (target or name[:8]).upper()[:8]
+        if target is None and len(name) > 8:
+            raise ValueError(f"Tool name '{name}' exceeds 8 chars; specify an explicit <=8-char target=")
+        slot = decode_target(encode_target(name if target is None else target))
         if slot in self._by_target:
             raise ValueError(f"Duplicate target slot: {slot}")
 
@@ -374,26 +407,34 @@ class Stp64Server:
 
     def dispatch_wire(self, wire: bytes) -> bytes:
         if len(wire) < HEADER_BYTES:
-            _, err_wire = seal_frame(OP_ERROR, b"truncated header", flags=FLAG_ERROR)
+            _, err_wire = seal_frame(OP_ERROR, b"truncated header", flags=FLAG_ERROR, target="ERR")
             return err_wire
         hdr = wire[:HEADER_BYTES]
         body = wire[HEADER_BYTES:]
+        req_seq = 0
+        safe_target = "ERR"
         try:
             # First pass verifies ECC, magic, ver, op, bounds, fnv1a (caps checked per-tool below)
             frame, _ = verify_frame(hdr, body, required_caps=0)
+            req_seq = frame.seq
+            self.last_call_flags = frame.flags
+            raw_t = decode_target(frame.target)
+            if 1 <= len(raw_t) <= 8 and all(0x20 <= ord(c) <= 0x7E for c in raw_t):
+                safe_target = raw_t.upper()
+
             if frame.op == OP_PING:
-                _, resp = seal_frame(OP_PING, b"", seq=frame.seq, cap_mask=frame.cap_mask, target="PONG")
+                _, resp = seal_frame(OP_PING, b"", seq=req_seq, cap_mask=frame.cap_mask, target="PONG")
                 return resp
             if frame.op == OP_INIT:
                 info = json.dumps({"server": self.name, "version": self.version, "protocol": "STP64V01"}).encode("utf-8")
-                _, resp = seal_frame(OP_RESULT, info, seq=frame.seq, cap_mask=frame.cap_mask, target="INIT")
+                _, resp = seal_frame(OP_RESULT, info, seq=req_seq, cap_mask=frame.cap_mask, target="INIT")
                 return resp
             if frame.op == OP_LIST:
                 listing = json.dumps(self.list_tools(), separators=(",", ":")).encode("utf-8")
-                _, resp = seal_frame(OP_RESULT, listing, seq=frame.seq, cap_mask=frame.cap_mask, target="LIST")
+                _, resp = seal_frame(OP_RESULT, listing, seq=req_seq, cap_mask=frame.cap_mask, target="LIST")
                 return resp
             if frame.op == OP_CALL:
-                slot = decode_target(frame.target)
+                slot = decode_target(frame.target).upper()
                 spec = self._by_target.get(slot)
                 if spec is None:
                     raise Stp64Error(ERR_OP, f"Unknown target slot: {slot}")
@@ -402,16 +443,17 @@ class Stp64Server:
                 args = json.loads(body.decode("utf-8")) if body else {}
                 out = spec.handler(args)
                 out_bytes = out if isinstance(out, bytes) else json.dumps(out, separators=(",", ":")).encode("utf-8")
-                _, resp = seal_frame(OP_RESULT, out_bytes, seq=frame.seq, cap_mask=frame.cap_mask, target=slot)
+                _, resp = seal_frame(OP_RESULT, out_bytes, seq=req_seq, cap_mask=frame.cap_mask, target=slot)
                 return resp
             raise Stp64Error(ERR_OP, f"Unsupported request opcode: {frame.op}")
         except Stp64Error as exc:
             msg = f"{exc.code}:{exc}".encode("utf-8")[:MAX_INLINE_BYTES]
-            _, resp = seal_frame(OP_ERROR, msg, flags=FLAG_ERROR)
+            _, resp = seal_frame(OP_ERROR, msg, flags=FLAG_ERROR, seq=req_seq, target=safe_target)
             return resp
         except Exception as exc:
-            msg = f"{type(exc).__name__}:{exc}".encode("utf-8")[:MAX_INLINE_BYTES]
-            _, resp = seal_frame(OP_ERROR, msg, flags=FLAG_ERROR)
+            detail = f"{type(exc).__name__}:{exc}" if self.debug else "internal tool error"
+            msg = detail.encode("utf-8")[:MAX_INLINE_BYTES]
+            _, resp = seal_frame(OP_ERROR, msg, flags=FLAG_ERROR, seq=req_seq, target=safe_target)
             return resp
 
 
@@ -432,6 +474,8 @@ class Stp64Client:
         _, wire = seal_frame(OP_PING, b"", seq=seq, cap_mask=self._cap_mask, target="PING")
         resp = self._send(wire)
         frame, _ = verify_frame(resp[:HEADER_BYTES], resp[HEADER_BYTES:])
+        if frame.seq != seq:
+            raise Stp64Error(ERR_OP, f"Response seq mismatch: expected {seq}, got {frame.seq}")
         return frame
 
     def call(self, target: str, args: dict[str, Any], *, cap_mask: int | None = None) -> tuple[Stp64Frame, bytes]:
@@ -446,6 +490,8 @@ class Stp64Client:
         )
         resp = self._send(wire)
         frame, _ = verify_frame(resp[:HEADER_BYTES], resp[HEADER_BYTES:])
+        if frame.seq != seq:
+            raise Stp64Error(ERR_OP, f"Response seq mismatch: expected {seq}, got {frame.seq}")
         return frame, resp[HEADER_BYTES:]
 
 
@@ -486,14 +532,32 @@ class Stp64PipeTransport:
         self._server = server
         self._rfd, self._wfd = os.pipe()
 
+    def _roundtrip(self, data: bytes) -> bytes:
+        if len(data) <= 4096:
+            _pipe_write_all(self._wfd, data)
+            return _pipe_read_exact(self._rfd, len(data))
+        writer_err: list[BaseException] = []
+
+        def _writer() -> None:
+            try:
+                _pipe_write_all(self._wfd, data)
+            except BaseException as exc:
+                writer_err.append(exc)
+
+        t = threading.Thread(target=_writer, daemon=True)
+        t.start()
+        got = _pipe_read_exact(self._rfd, len(data))
+        t.join(timeout=10.0)
+        if writer_err:
+            raise writer_err[0]
+        return got
+
     def send(self, wire: bytes) -> bytes:
         if len(wire) > PAGE_BYTES:
             raise Stp64Error(ERR_LEN, f"Wire frame {len(wire)} exceeds 64 KiB page")
-        os.write(self._wfd, wire)
-        req = os.read(self._rfd, len(wire))
+        req = self._roundtrip(wire)
         resp = self._server.dispatch_wire(req)
-        os.write(self._wfd, resp)
-        return os.read(self._rfd, len(resp))
+        return self._roundtrip(resp)
 
     def close(self) -> None:
         os.close(self._rfd)
@@ -545,7 +609,7 @@ def _cmd_inspect(hex_str: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="stp64", description="stp64 v0.1.0 CLI")
+    p = argparse.ArgumentParser(prog="stp64", description="stp64 v0.1.1 CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selftest", help="Run built-in protocol & 512-bit ECC self-test")
     pi = sub.add_parser("inspect", help="Decode and verify a hex-encoded stp64 frame")

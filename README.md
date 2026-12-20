@@ -3,15 +3,15 @@
 `stp64` is a minimal, zero-dependency wire protocol and adapter kit for local AI tool execution, built around a fixed **64-byte L1 cache-line header** (`STP64V01`), compile-time ABI verification, fail-closed capability bitmasks, 7-word `SECDED(72,64)` header error recovery, and a drop-in JSON-RPC 2.0 (MCP) compatibility shim.
 
 - **License:** [Apache-2.0](LICENSE) (`Copyright 2026 Neon Maw LLC`, https://neonmaw.org)
-- **Release Status:** **`v0.1.0` — Milestone 1 (Core Wire Contract + DX Shim)**
+- **Release Status:** **`v0.1.1` — Milestone 1 (Hardened Core Wire Contract + DX Shim)**
 - **Dependencies:** Zero third-party dependencies (pure C99/C89 header + Python 3.10+ stdlib)
 
 > [!IMPORTANT]
-> **Explicit Maturity Statement (No Ambiguity):** `v0.1.0` is **Milestone 1**, engineered on an enterprise-oriented track from day one. It is **not** yet claimed as a full production enterprise deployment. The matrix below states plainly what is verified today versus what is scheduled for `v1.0`.
+> **Explicit Maturity Statement (No Ambiguity):** `v0.1.1` is **Milestone 1**, engineered on an enterprise-oriented track from day one. It is **not** yet claimed as a full production enterprise deployment. The matrix below states plainly what is verified today versus what is scheduled for `v1.0`.
 
 ## Release & Enterprise Readiness Matrix
 
-| Capability | Status in `v0.1.0` | Scheduled for `v1.0` |
+| Capability | Status in `v0.1.1` | Scheduled for `v1.0` |
 |---|---|---|
 | Fixed `64 B` naturally aligned C header (`0 B` padding, static assert) | Verified (`include/stp64.h`) | Frozen ABI |
 | Strict `O(1)` header bounds (`len <= 65472`) before payload read | Verified (C + Python) | Hardened + fuzz corpus |
@@ -19,7 +19,7 @@
 | 7-word `SECDED(72,64)` single-bit heal / double-bit reject (`512/512` bits) | Verified (C + Python) | SIMD / branchless fast path |
 | `FNV-1a` 64-bit payload integrity check (non-cryptographic) | Verified (C + Python) | Retained for corruption detection |
 | Sandboxed `STP64_FLAG_REF` path resolver (blocks traversal & symlink escape) | Verified (Python) | Descriptor handle tables |
-| Drop-in JSON-RPC 2.0 (MCP) bridge (`Content-Length` + newline JSON) | Verified (`python/stp64_mcp_bridge.py`) | Bidirectional proxy binary |
+| Drop-in JSON-RPC 2.0 (MCP) bridge (`Content-Length` + newline JSON, fail-closed `caller_caps=0`) | Verified (`python/stp64_mcp_bridge.py`) | Bidirectional proxy binary |
 | `64 KiB` shared-memory page transport (`mmap`) + OS pipe transport | Verified (Python) | Named-pipe / `AF_UNIX` native C |
 | Windows current-user SID DACLs / POSIX `0600` IPC ACLs | Planned | Required for `v1.0` |
 | Keyed HMAC-SHA256 / AEAD auth for untrusted or cross-host hops | Planned | Required for `v1.0` |
@@ -91,6 +91,19 @@ Measured on Windows x64, Python 3.12 (`--iters 20000`, updated on final local ve
 | Binary asset (`780 KB` base64-in-JSON vs `STP64_FLAG_REF`) | `1,040,045 B` (`+33.34%`, `4.03 ms`) | `84 B` (`0%` bloat, `0.0275 ms`) | **`99.99%` smaller descriptor** |
 
 Run `python bench/bench_stp64.py --iters 20000` locally to reproduce on your hardware.
+
+## Changelog
+
+- **`v0.1.1` (Hardening Pass):**
+  - Default `serve_stdio()` and `handle_mcp_message()` `caller_caps` to `0` (fail-closed least privilege).
+  - Bound `Content-Length` headers (`DEFAULT_MAX_MCP_BYTES`), cap header line count, and return JSON-RPC `-32700` Parse Error on malformed payloads instead of crashing.
+  - Stamp bridged external MCP `tools/call` frames with `STP64_FLAG_UNTRUSTED`.
+  - Preserve `seq` on `OP_ERROR` frames and sanitize unhandled exceptions (`internal tool error` unless `debug=True`).
+  - Reject overlong (`> 8` byte) or non-printable `target` slots (`STP64_ERR_TARGET = -9`) and normalize ASCII case consistently across C and Python.
+  - Add `_pipe_read_exact` / `_pipe_write_all` (with deadlock-free loopback threading above `4 KiB`) in `Stp64PipeTransport`.
+  - Add fail-closed `stp64_wire_verify()` and `static const` `SECDED(72,64)` parity/syndrome lookup tables in `include/stp64.h`.
+  - Add symlink-escape, bridge hardening, target validation, and `32 KiB` pipe transport unit tests.
+- **`v0.1.0` (Milestone 1):** Initial clean-room 64-byte frame contract, `SECDED(72,64)`, Python SDK, MCP shim, benchmarks, and CI template.
 
 ## Documentation
 

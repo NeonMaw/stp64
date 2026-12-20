@@ -1,4 +1,4 @@
-# stp64 Wire Specification (`v0.1.0`)
+# stp64 Wire Specification (`v0.1.1`)
 
 Copyright 2026 Neon Maw LLC — Licensed under Apache-2.0.
 
@@ -24,7 +24,7 @@ All multi-byte integers are **little-endian**.
 | `32..39` | `w[4]` | `uint64_t` | `cap_mask` | Caller/required capability bitmask |
 | `40..47` | `w[5]` | `uint64_t` | `fnv1a` | FNV-1a 64-bit of payload bytes (`0xcbf29ce484222325` if `len == 0`) |
 | `48..55` | `w[6]` | `uint64_t` | `ecc` | 8-byte `SECDED(72,64)` field (Section 5) |
-| `56..63` | `w[7]` | `char[8]` | `target` | ASCII tool slot, NUL-padded on the right |
+| `56..63` | `w[7]` | `char[8]` | `target` | Printable ASCII (`0x20..0x7E`), `<= 8` bytes, uppercased, NUL-padded (`STP64_ERR_TARGET = -9` otherwise) |
 
 ## 3. Opcodes & 1:1 MCP Mapping
 

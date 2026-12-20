@@ -18,7 +18,7 @@ CAP_TRANSFORM = 1 << 1
 
 
 def build_server() -> Stp64Server:
-    srv = Stp64Server(name="stp64-echo", version="0.1.0")
+    srv = Stp64Server(name="stp64-echo", version="0.1.1")
 
     @srv.tool(
         "echo",
